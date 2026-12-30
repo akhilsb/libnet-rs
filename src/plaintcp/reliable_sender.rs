@@ -305,18 +305,12 @@ where
         // This buffer keeps all messages and handlers that we have successfully transmitted but for
         // which we are still waiting to receive an ACK.
         let mut pending_replies : VecDeque<(SendMsg, oneshot::Sender<RecvMsg>)>= VecDeque::new();
+        // One reader for the whole connection: a read can bring more than one ACK,
+        // and the reader keeps the ones that are not used yet.
+        let (rd, wr) = stream.split();
+        let mut reader = FramedRead::new(rd, Decodec::<RecvMsg>::new());
+        let mut writer = FramedWrite::new(wr, EnCodec::<SendMsg>::new());
         'connection: loop {
-            let (rd, wr) = stream.split();
-            let decodec_reader = Decodec::<RecvMsg>::new();
-            let encodec_writer = EnCodec::<SendMsg>::new();
-            let mut reader = FramedRead::new(
-                rd, 
-                decodec_reader
-            );
-            let mut writer = FramedWrite::new(
-                wr, 
-                encodec_writer
-            );
             // Write all messages of the buffer, then flush once: one socket write
             // for a burst of messages instead of one for each message.
             let batch_start = pending_replies.len();
