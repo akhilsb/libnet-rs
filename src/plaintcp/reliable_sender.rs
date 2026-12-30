@@ -307,43 +307,47 @@ where
         let mut pending_replies : VecDeque<(SendMsg, oneshot::Sender<RecvMsg>)>= VecDeque::new();
         // One reader for the whole connection: a read can bring more than one ACK,
         // and the reader keeps the ones that are not used yet.
-        let (rd, wr) = stream.split();
+        let (rd, mut wr) = stream.split();
         let mut reader = FramedRead::new(rd, Decodec::<RecvMsg>::new());
-        let mut writer = FramedWrite::new(wr, EnCodec::<SendMsg>::new());
         'connection: loop {
-            // Write all messages of the buffer, then flush once: one socket write
-            // for a burst of messages instead of one for each message.
-            let batch_start = pending_replies.len();
-            while let Some((data, handler)) = self.buffer.pop_front() {
-                // Skip messages that have been cancelled.
-                if handler.is_closed() {
-                    continue;
-                }
-
-                // Try to queue the message in the writer.
-                match writer.feed(data.clone()).await {
-                    Ok(()) => {
-                        // The message is queued; it moves to `pending_replies`
-                        // while we wait for an ACK.
-                        pending_replies.push_back((data, handler));
+            if !self.buffer.is_empty() {
+                // Write all messages of the buffer, then flush once: one socket write
+                // for a burst of messages instead of one for each message. The writer
+                // is empty after the flush. A writer for each batch frees the memory
+                // of a large batch while the connection waits.
+                let mut writer = FramedWrite::new(&mut wr, EnCodec::<SendMsg>::new());
+                let batch_start = pending_replies.len();
+                while let Some((data, handler)) = self.buffer.pop_front() {
+                    // Skip messages that have been cancelled.
+                    if handler.is_closed() {
+                        continue;
                     }
-                    Err(e) => {
-                        // We failed to queue the message: put it back, and the
-                        // rest of the batch, which may not have reached the socket.
-                        self.buffer.push_front((data, handler));
+
+                    // Try to queue the message in the writer.
+                    match writer.feed(data.clone()).await {
+                        Ok(()) => {
+                            // The message is queued; it moves to `pending_replies`
+                            // while we wait for an ACK.
+                            pending_replies.push_back((data, handler));
+                        }
+                        Err(e) => {
+                            // We failed to queue the message: put it back, and the
+                            // rest of the batch, which may not have reached the socket.
+                            self.buffer.push_front((data, handler));
+                            Self::requeue_batch(&mut pending_replies, batch_start, &mut self.buffer);
+                            break 'connection NetError::SendingFailed(self.address, e);
+                        }
+                    }
+                }
+                if pending_replies.len() > batch_start {
+                    if let Err(e) = writer.flush().await {
+                        // It is not known which messages of this batch reached the
+                        // socket: put the whole batch back, in order, to send it again.
                         Self::requeue_batch(&mut pending_replies, batch_start, &mut self.buffer);
                         break 'connection NetError::SendingFailed(self.address, e);
                     }
+                    log::debug!("{} message(s) sent to {}", pending_replies.len() - batch_start, self.address);
                 }
-            }
-            if pending_replies.len() > batch_start {
-                if let Err(e) = writer.flush().await {
-                    // It is not known which messages of this batch reached the
-                    // socket: put the whole batch back, in order, to send it again.
-                    Self::requeue_batch(&mut pending_replies, batch_start, &mut self.buffer);
-                    break 'connection NetError::SendingFailed(self.address, e);
-                }
-                log::debug!("{} message(s) sent to {}", pending_replies.len() - batch_start, self.address);
             }
             // Check if there are any new messages to send or if we get an ACK for messages we already sent.
             tokio::select! {
